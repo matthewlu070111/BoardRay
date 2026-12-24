@@ -12,7 +12,7 @@ import (
 	"github.com/matthewlu070111/BoardRay/internal/agent"
 )
 
-var version = "dev"
+var version = agent.Version
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
@@ -34,6 +34,12 @@ func run(args []string) error {
 		}
 		fmt.Printf("%s\t%s\t%s\n", value.PrivateKey, value.PublicKey, value.ShortID)
 		return nil
+	}
+	if len(args) == 2 && args[0] == "health" {
+		return agent.Health(args[1])
+	}
+	if len(args) == 2 && args[0] == "checkpoint" {
+		return agent.Checkpoint(context.Background(), args[1])
 	}
 	flags := flag.NewFlagSet("boardray-agent", flag.ContinueOnError)
 	configPath := flags.String("config", "/etc/boardray/config.json", "configuration file")

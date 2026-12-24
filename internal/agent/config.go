@@ -99,9 +99,6 @@ func defaults(value *Config) {
 	if value.Runtime.StaleGraceSeconds == 0 {
 		value.Runtime.StaleGraceSeconds = 900
 	}
-	if value.VPSPanel != nil && value.VPSPanel.AnnouncedVersion == "" {
-		value.VPSPanel.AnnouncedVersion = VPSPanelVersion
-	}
 }
 
 func validateConfig(value Config) error {
@@ -257,5 +254,13 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return os.Rename(temporaryPath, path)
+	if err := os.Rename(temporaryPath, path); err != nil {
+		return err
+	}
+	directory, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
 }

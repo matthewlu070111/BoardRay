@@ -20,7 +20,7 @@ type statsResponse struct {
 func collectStats(ctx context.Context, runtime RuntimeConfig, run func(context.Context, string, ...string) ([]byte, error)) (map[string]Counter, error) {
 	output, err := run(ctx, runtime.XrayBinary, "api", "statsquery", "--server="+runtime.StatsAddress, "-pattern", "user>>>")
 	if err != nil {
-		return nil, fmt.Errorf("query Xray stats: %w: %s", err, truncate(output))
+		return nil, fmt.Errorf("query Xray stats: %w", err)
 	}
 	return parseStats(output)
 }
@@ -45,6 +45,10 @@ func parseStats(data []byte) (map[string]Counter, error) {
 			return nil, errors.New("Xray returned duplicate user counter")
 		}
 		seen[key] = true
+		// Xray omits the protobuf value for an existing zero counter.
+		if len(item.Value) == 0 {
+			item.Value = json.RawMessage("0")
+		}
 		parsed, err := strconv.ParseInt(strings.Trim(string(item.Value), `"`), 10, 64)
 		if err != nil || parsed < 0 {
 			return nil, errors.New("Xray returned invalid byte counter")
@@ -106,16 +110,6 @@ func countersWithPrefix(current map[string]Counter, prefix string) map[string]Co
 		}
 	}
 	return filtered
-}
-
-func rewindCounterDeltas(state *persistentState, current, deltas map[string]Counter, prefix string) {
-	for statsID, delta := range deltas {
-		if !strings.HasPrefix(statsID, prefix) {
-			continue
-		}
-		value := current[statsID]
-		state.Counters[statsID] = Counter{Uplink: value.Uplink - delta.Uplink, Downlink: value.Downlink - delta.Downlink}
-	}
 }
 
 func counterDelta(current, previous int64) int64 {

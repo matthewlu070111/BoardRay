@@ -28,7 +28,7 @@ func runVPSWebSocket(ctx context.Context, client *vpsPanelClient, changed chan<-
 		case <-timer.C:
 		}
 		if delay < 30*time.Second {
-			delay *= 2
+			delay = min(30*time.Second, delay*2)
 		}
 	}
 }
@@ -45,13 +45,22 @@ func connectVPSWebSocket(ctx context.Context, client *vpsPanelClient, changed ch
 	}
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+client.config.AgentToken)
-	header.Set("X-VPS-Panel-Agent-Version", client.config.AnnouncedVersion)
-	connection, response, err := websocket.Dial(ctx, endpoint.String(), &websocket.DialOptions{HTTPHeader: header})
+	header.Set("X-VPS-Panel-Agent-Version", client.version)
+	header.Set("X-VPS-Panel-Agent-Implementation", implementation)
+	header.Set("X-VPS-Panel-Agent-API", fmt.Sprint(apiVersion))
+	header.Set("X-VPS-Panel-Agent-Capabilities", capabilities)
+	dial, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	connection, response, err := websocket.Dial(dial, endpoint.String(), &websocket.DialOptions{HTTPHeader: header, HTTPClient: &http.Client{CheckRedirect: rejectRedirect}})
 	if err != nil {
 		if response != nil {
 			response.Body.Close()
+			switch response.StatusCode {
+			case 401, 403, 409, 400:
+				return fmt.Errorf("authentication or implementation rejected (HTTP %d), retaining identity", response.StatusCode)
+			}
 		}
-		return err
+		return fmt.Errorf("websocket handshake failed")
 	}
 	defer connection.CloseNow()
 	connection.SetReadLimit(8 << 10)
@@ -87,13 +96,13 @@ func readVPSMessages(ctx context.Context, connection *websocket.Conn, client *vp
 	for {
 		kind, data, err := connection.Read(ctx)
 		if err != nil {
-			return err
+			return fmt.Errorf("websocket disconnected")
 		}
 		var message struct {
 			Type    string          `json:"type"`
 			Version json.RawMessage `json:"version"`
 		}
-		if kind != websocket.MessageText || json.Unmarshal(data, &message) != nil {
+		if kind != websocket.MessageText || json.Unmarshal(data, &message) != nil || strings.TrimSpace(message.Type) == "" {
 			return fmt.Errorf("invalid vps-panel websocket message")
 		}
 		switch message.Type {
@@ -107,11 +116,11 @@ func readVPSMessages(ctx context.Context, connection *websocket.Conn, client *vp
 			if json.Unmarshal(message.Version, &version) != nil || version == "" {
 				return fmt.Errorf("invalid vps-panel upgrade message")
 			}
-			reportContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			reportContext, cancel := context.WithTimeout(ctx, 10*time.Second)
 			_ = client.reportUpgradeUnsupported(reportContext, version)
 			cancel()
 		default:
-			return fmt.Errorf("unknown vps-panel websocket message")
+			continue
 		}
 	}
 }

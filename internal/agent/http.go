@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 const maxResponseBytes = 2 << 20
@@ -41,16 +40,7 @@ func jsonRequest(ctx context.Context, client *http.Client, method, endpoint, tok
 		accepted = accepted || response.StatusCode == status
 	}
 	if !accepted {
-		var payload struct {
-			Error string `json:"error"`
-		}
-		data, _ := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
-		_ = json.Unmarshal(data, &payload)
-		message := strings.TrimSpace(payload.Error)
-		if message == "" || (token != "" && strings.Contains(message, token)) {
-			message = response.Status
-		}
-		return &statusError{Status: response.StatusCode, Message: message}
+		return &statusError{Status: response.StatusCode, Message: fmt.Sprintf("HTTP %d", response.StatusCode)}
 	}
 	if output == nil || response.StatusCode == http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))

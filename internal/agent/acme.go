@@ -39,8 +39,8 @@ func ensureCertificate(ctx context.Context, runtime RuntimeConfig, domain, email
 		return "", "", false, err
 	}
 	issue := acmeIssueArgs(runtime, domain, email)
-	if output, err := run(ctx, "sh", append([]string{runtime.ACMEScript}, issue...)...); err != nil {
-		return "", "", false, fmt.Errorf("ACME issuance failed; verify DNS and TCP/80: %w: %s", err, truncate(output))
+	if _, err := run(ctx, "sh", append([]string{runtime.ACMEScript}, issue...)...); err != nil {
+		return "", "", false, fmt.Errorf("ACME issuance failed; verify DNS and TCP/80: %w", err)
 	}
 	staging := filepath.Join(directory, ".staging")
 	if err := os.MkdirAll(staging, 0o700); err != nil {
@@ -48,8 +48,8 @@ func ensureCertificate(ctx context.Context, runtime RuntimeConfig, domain, email
 	}
 	stagedCertificate, stagedKey := filepath.Join(staging, "fullchain.pem"), filepath.Join(staging, "private.key")
 	install := append(acmeBaseArgs(runtime), "--install-cert", "-d", domain, "--ecc", "--fullchain-file", stagedCertificate, "--key-file", stagedKey)
-	if output, err := run(ctx, "sh", append([]string{runtime.ACMEScript}, install...)...); err != nil {
-		return "", "", false, fmt.Errorf("install ACME certificate: %w: %s", err, truncate(output))
+	if _, err := run(ctx, "sh", append([]string{runtime.ACMEScript}, install...)...); err != nil {
+		return "", "", false, fmt.Errorf("install ACME certificate: %w", err)
 	}
 	valid, err = certificateValid(stagedCertificate, stagedKey, domain, time.Now(), time.Hour)
 	if err != nil || !valid {
@@ -119,11 +119,17 @@ server {
 	if err := atomicWrite(configPath, content, 0o644); err != nil {
 		return fmt.Errorf("write ACME Nginx configuration: %w", err)
 	}
+	restore := func() error {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return os.Remove(configPath)
+		}
+		return atomicWrite(configPath, previous, 0644)
+	}
 	if output, err := run(ctx, "nginx", "-t"); err != nil {
-		return fmt.Errorf("validate ACME Nginx configuration: %w: %s", err, truncate(output))
+		return errors.Join(fmt.Errorf("validate ACME Nginx configuration: %w: %s", err, truncate(output)), restore())
 	}
 	if output, err := run(ctx, "nginx", "-s", "reload"); err != nil {
-		return fmt.Errorf("reload ACME Nginx configuration: %w: %s", err, truncate(output))
+		return errors.Join(fmt.Errorf("reload ACME Nginx configuration: %w: %s", err, truncate(output)), restore())
 	}
 	return nil
 }

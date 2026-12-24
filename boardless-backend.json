@@ -3,12 +3,12 @@
   "schemaVersion": 1,
   "backendId": "io.github.matthewlu070111.boardray",
   "name": "BoardRay Xray Agent",
-  "version": "v0.4.2",
+  "version": "v0.5.0",
   "panelApiVersion": "v1",
   "capabilities": ["nodeTrafficLimit"],
   "install": {
     "script": "scripts/install.sh",
-    "sha256": "1f0f8434dc6092226b5d60ca7902086c2485aa33ac847f8c792a146409c8f85c",
+    "sha256": "f3aa66952d19cc4cd1b69dabac5226d1bcab3829b9dcf9f749e450cbcd1122d6",
     "uninstallScript": "scripts/uninstall.sh"
   },
   "presets": [
@@ -88,14 +88,6 @@
           "sensitive": true,
           "when": { "key": "enableVpsPanel", "equals": "true" },
           "help": "仅用于本次安装，不会保存在 BoardLess 节点配置或安装令牌记录中"
-        },
-        {
-          "key": "vpsAgentVersion",
-          "label": "VPS Panel Agent 兼容版本",
-          "type": "text",
-          "default": "v0.25.0",
-          "installArg": "--vps-agent-version",
-          "when": { "key": "enableVpsPanel", "equals": "true" }
         }
       ],
       "generatedOutputs": []
@@ -166,14 +158,6 @@
           "sensitive": true,
           "when": { "key": "enableVpsPanel", "equals": "true" },
           "help": "仅用于本次安装，不会保存在 BoardLess 节点配置或安装令牌记录中"
-        },
-        {
-          "key": "vpsAgentVersion",
-          "label": "VPS Panel Agent 兼容版本",
-          "type": "text",
-          "default": "v0.25.0",
-          "installArg": "--vps-agent-version",
-          "when": { "key": "enableVpsPanel", "equals": "true" }
         }
       ],
       "generatedOutputs": ["realityPublicKey", "shortId"]

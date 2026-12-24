@@ -11,8 +11,7 @@
   },
   "vps_panel": {
     "panel_url": "https://vps-panel.example.com",
-    "enrollment_token": "replace-me",
-    "announced_version": "v0.25.0"
+    "enrollment_token": "replace-me"
   },
   "runtime": {
     "state_path": "/var/lib/boardray/state.json",

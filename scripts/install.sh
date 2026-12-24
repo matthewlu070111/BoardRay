@@ -2,10 +2,10 @@
 set -euo pipefail
 
 REPOSITORY="matthewlu070111/BoardRay"
-DEFAULT_AGENT_VERSION="v0.4.2"
-XRAY_VERSION="v26.3.27"
-XRAY_AMD64_SHA256="23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae"
-XRAY_ARM64_SHA256="4d30283ae614e3057f730f67cd088a42be6fdf91f8639d82cb69e48cde80413c"
+DEFAULT_AGENT_VERSION="v0.5.0"
+XRAY_VERSION="v26.12.22"
+XRAY_AMD64_SHA256="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
+XRAY_ARM64_SHA256="8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6"
 ACME_REVISION="3661fd86b6304115e42f43910e6dd452ab9866d6"
 ACME_SHA256="fcabf274d4f96966ec933879ae0257266e8ef2f7d16161f14b84dd896c0cac32"
 
@@ -28,7 +28,7 @@ fallback_site_set=false
 force_fallback=false
 vps_panel_url=""
 vps_enrollment_token=""
-vps_agent_version="v0.25.0"
+
 unattended=false
 update_only=false
 
@@ -55,7 +55,7 @@ while [[ $# -gt 0 ]]; do
     --force-fallback) force_fallback=true; shift ;;
     --vps-panel-url) need_value "$@"; vps_panel_url="${2%/}"; shift 2 ;;
     --vps-enrollment-token) need_value "$@"; vps_enrollment_token="$2"; shift 2 ;;
-    --vps-agent-version) need_value "$@"; vps_agent_version="$2"; shift 2 ;;
+    --vps-agent-version) need_value "$@"; printf "Ignoring deprecated --vps-agent-version\n" >&2; shift 2 ;;
     --update) update_only=true; shift ;;
     --unattended) unattended=true; shift ;;
     --help)
@@ -77,7 +77,7 @@ done
 [[ $EUID -eq 0 ]] || die "run as root"
 [[ "$mode" == "boardless" || "$mode" == "vps-panel" || "$mode" == "both" ]] || die "invalid --mode"
 [[ "$service_name" =~ ^[A-Za-z0-9_.@-]+$ ]] || die "invalid --service-name"
-[[ "$install_dir" == /* && "$install_dir" != *[[:space:]]* ]] || die "--install-dir must be an absolute path without spaces"
+[[ "$install_dir" =~ ^/[A-Za-z0-9_./-]+$ && "$install_dir" == "$(realpath -m "$install_dir")" ]] || die "--install-dir must be an absolute path without spaces"
 case "$install_dir" in /|/opt|/usr|/etc|/var|/bin|/sbin) die "--install-dir is too broad" ;; esac
 [[ "$agent_version" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || die "invalid --agent-version"
 if $fallback_site_set; then
@@ -90,10 +90,13 @@ case "$(uname -m)" in
   *) die "unsupported architecture: $(uname -m)" ;;
 esac
 
-for command in curl jq unzip sha256sum; do
+for command in curl jq unzip sha256sum flock; do
   command -v "$command" >/dev/null || die "$command is required"
 done
 
+umask 077
+exec 9>/run/boardray-upgrade.lock
+flock -n 9 || die "upgrade already in progress"
 config_dir="/etc/boardray"
 state_dir="/var/lib/boardray"
 config_path="$config_dir/config.json"
@@ -128,25 +131,135 @@ if ! $update_only && [[ "$mode" != "boardless" ]]; then
 fi
 
 mkdir -p "$install_dir/bin" "$install_dir/xray" "$install_dir/acme" "$config_dir/xray" "$state_dir"
-rm -f "$config_dir/xray/config.previous.json"
+
 chmod 700 "$config_dir" "$config_dir/xray" "$state_dir"
 
 tmp_dir="$(mktemp -d /tmp/boardray-install.XXXXXX)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
+# Existing installations use a separate transaction. Never regenerate credentials,
+# systemd units, ACME files or the operator's Nginx configuration during upgrade.
+agent_bin="$install_dir/bin/boardray-agent"
+core_dir="$install_dir/xray"
+transaction="$install_dir/.upgrade"
+replace_file() {
+  local stage
+  stage="$(mktemp "$2.new.XXXXXX")" || return 1
+  install -m "$3" "$1" "$stage" && mv -fT "$stage" "$2"
+}
+restore_upgrade() {
+  systemctl stop "$service_name.service" || return 1
+  if systemctl is-active --quiet boardray-xray.service; then
+    "$transaction/checkpoint" checkpoint "$config_path" || printf 'Final candidate sample unavailable\n' >&2
+  fi
+  replace_file "$transaction/agent" "$agent_bin" 0755 || return 1
+  replace_file "$transaction/xray" "$core_dir/xray" 0755 || return 1
+  for db in geoip.dat geosite.dat; do
+    replace_file "$transaction/$db" "$core_dir/$db" 0644 || return 1
+  done
+  replace_file "$transaction/config.json" "$runtime_config" 0600 || return 1
+  systemctl restart boardray-xray.service || return 1
+  "$transaction/checkpoint" health "$config_path" || return 1
+  systemctl start "$service_name.service" || return 1
+  systemctl is-active --quiet "$service_name.service" || return 1
+  rm -f "$transaction/active"
+}
+finish_upgrade() {
+  local result=$?
+  trap - EXIT
+  if [[ -f "$transaction/active" ]]; then
+    restore_upgrade || printf 'Rollback incomplete. Inspect managed units and rerun --update.\n' >&2
+  elif [[ -f "$transaction/stopping" ]]; then
+    systemctl start "$service_name.service" || true
+  fi
+  rm -rf "$tmp_dir"
+  exit "$result"
+}
+existing=false
+if [[ -f "$config_path" ]]; then
+  existing=true
+  if [[ ! -e "$agent_bin" && ! -e "$core_dir/xray" && ! -e /etc/systemd/system/boardray-xray.service && ! -e "/etc/systemd/system/$service_name.service" && ! -e "$transaction/active" ]]; then
+    existing=false
+    fallback_site="$(jq -r '.runtime.fallback_site // empty' "$config_path")"
+  fi
+  [[ "$(jq -r '.runtime.xray_binary // "/opt/boardray/xray/xray"' "$config_path")" == "$core_dir/xray" ]] || die "custom Xray binary preserved; manual upgrade required"
+  runtime_config="$(jq -r '.runtime.xray_config // "/etc/boardray/xray/config.json"' "$config_path")"
+  [[ "$runtime_config" == /etc/boardray/xray/config.json && "$(jq -r '.runtime.xray_service // "boardray-xray.service"' "$config_path")" == boardray-xray.service ]] || die "custom Xray configuration or service preserved"
+fi
+if $existing; then
+  grep -Fxq "ExecStart=$core_dir/xray run -config $runtime_config" /etc/systemd/system/boardray-xray.service || die "unmanaged core unit"
+  grep -Fxq "ExecStart=$agent_bin -config $config_path" "/etc/systemd/system/$service_name.service" || die "unmanaged agent unit"
+  if [[ -f "$transaction/active" ]]; then
+    restore_upgrade || die "interrupted rollback failed"
+    die "restored interrupted upgrade; review before retry"
+  fi
+  if [[ -f "$transaction/stopping" ]]; then
+    systemctl start "$service_name.service"
+    rm -f "$transaction/stopping"
+  fi
+  if $fallback_site_set || $force_fallback; then
+    die "update preserves Nginx and fallback settings; edit them separately"
+  fi
+fi
+
 release_base="https://github.com/$REPOSITORY/releases/download/$agent_version"
 curl -fsSL "$release_base/SHA256SUMS" -o "$tmp_dir/SHA256SUMS"
 agent_asset="boardray-linux-$arch"
 curl -fsSL "$release_base/$agent_asset" -o "$tmp_dir/$agent_asset"
-(cd "$tmp_dir" && grep "  $agent_asset\$" SHA256SUMS | sha256sum -c -) || die "Agent checksum verification failed"
-install -m 0755 "$tmp_dir/$agent_asset" "$install_dir/bin/boardray-agent"
+(cd "$tmp_dir" && grep -E "^[0-9a-f]{64}  $agent_asset\$" SHA256SUMS | sha256sum -c -) || die "Agent checksum verification failed"
+chmod 0755 "$tmp_dir/$agent_asset"
+[[ "$("$tmp_dir/$agent_asset" version)" == "boardray-agent $agent_version" ]] || die "unexpected Agent version"
 
-if [[ -f "$config_path" ]]; then
-  printf 'Existing %s preserved; BoardRay will be updated to %s.\n' "$config_path" "$agent_version"
-  if ! $fallback_site_set; then
-    fallback_site="$(jq -r '.runtime.fallback_site // empty' "$config_path")"
+xray_url="https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$xray_asset"
+curl -fsSL "$xray_url" -o "$tmp_dir/xray.zip"
+printf '%s  %s\n' "$xray_sha" "$tmp_dir/xray.zip" | sha256sum -c - || die "Xray checksum verification failed"
+unzip -p "$tmp_dir/xray.zip" xray > "$tmp_dir/xray"
+unzip -p "$tmp_dir/xray.zip" geoip.dat > "$tmp_dir/geoip.dat"
+unzip -p "$tmp_dir/xray.zip" geosite.dat > "$tmp_dir/geosite.dat"
+chmod 0755 "$tmp_dir/xray"
+[[ "$("$tmp_dir/xray" version | awk 'NR==1 {print $2}')" == "${XRAY_VERSION#v}" ]] || die "unexpected Xray version"
+if $existing; then
+  [[ "$agent_version" == "$DEFAULT_AGENT_VERSION" ]] || die "use the matching release installer"
+  [[ -f "$runtime_config" && ! -e "$runtime_config.rollback" ]] || die "resolve pending runtime recovery before upgrading"
+  "$agent_bin" version
+  "$core_dir/xray" version
+  "$tmp_dir/xray" run -test -config "$runtime_config" >/dev/null 2>&1 || die "candidate rejected installed configuration"
+  if cmp -s "$tmp_dir/$agent_asset" "$agent_bin" && cmp -s "$tmp_dir/xray" "$core_dir/xray" &&
+     cmp -s "$tmp_dir/geoip.dat" "$core_dir/geoip.dat" && cmp -s "$tmp_dir/geosite.dat" "$core_dir/geosite.dat"; then
+    systemctl is-active --quiet "$service_name.service"
+    "$agent_bin" health "$config_path"
+    exit 0
   fi
-else
+  install -d -m 0700 "$transaction"
+  install -m 0755 "$tmp_dir/$agent_asset" "$transaction/checkpoint"
+  install -m 0755 "$agent_bin" "$transaction/agent"
+  install -m 0755 "$core_dir/xray" "$transaction/xray"
+  install -m 0600 "$core_dir/geoip.dat" "$core_dir/geosite.dat" "$transaction/"
+  trap finish_upgrade EXIT
+  touch "$transaction/stopping"
+  systemctl stop "$service_name.service"
+  [[ ! -e "$runtime_config.rollback" ]] || die "runtime recovery pending"
+  install -m 0600 "$runtime_config" "$transaction/config.json"
+  "$tmp_dir/xray" run -test -config "$runtime_config" >/dev/null 2>&1 || die "configuration changed during staging"
+  "$transaction/checkpoint" checkpoint "$config_path"
+  mv "$transaction/stopping" "$transaction/active"
+  sync -f "$transaction"
+  replace_file "$tmp_dir/$agent_asset" "$agent_bin" 0755
+  replace_file "$tmp_dir/geoip.dat" "$core_dir/geoip.dat" 0644
+  replace_file "$tmp_dir/geosite.dat" "$core_dir/geosite.dat" 0644
+  replace_file "$tmp_dir/xray" "$core_dir/xray" 0755
+  systemctl restart boardray-xray.service
+  "$agent_bin" health "$config_path"
+  systemctl start "$service_name.service"
+  sleep 2
+  systemctl is-active --quiet "$service_name.service"
+  sync -f "$install_dir"
+  rm "$transaction/active"
+  printf 'BoardRay %s and Xray %s activated.\n' "$agent_version" "$XRAY_VERSION"
+  exit 0
+fi
+install -m 0755 "$tmp_dir/$agent_asset" "$agent_bin"
+if [[ ! -f "$config_path" ]]; then
   if [[ "$mode" != "vps-panel" && "$preset" == "vless-tcp-xtls-vision-reality" && -n "$install_token" ]]; then
     IFS=$'\t' read -r reality_private reality_public reality_short_id < <("$install_dir/bin/boardray-agent" keygen)
   fi
@@ -172,11 +285,11 @@ else
     --arg mode "$mode" --arg panel "$panel_url" --arg node_token "$node_token" --arg preset "$preset" \
     --arg domain "$domain" --arg email "$acme_email" --arg target "$reality_target" \
     --arg private "$reality_private" --arg public "$reality_public" --arg short "$reality_short_id" \
-    --arg vps_panel "$vps_panel_url" --arg vps_enrollment "$vps_enrollment_token" --arg vps_version "$vps_agent_version" \
+    --arg vps_panel "$vps_panel_url" --arg vps_enrollment "$vps_enrollment_token" \
     --arg install_dir "$install_dir" \
     '{mode:$mode,runtime:{state_path:"/var/lib/boardray/state.json",xray_binary:($install_dir+"/xray/xray"),xray_config:"/etc/boardray/xray/config.json",xray_service:"boardray-xray.service",cert_dir:"/etc/boardray/xray/certs",acme_script:($install_dir+"/acme/acme.sh"),acme_home:"/var/lib/boardray/acme",fallback_address:"127.0.0.1:18080",stats_address:"127.0.0.1:10085",stale_grace_seconds:900}}
       + (if $mode == "vps-panel" then {} else {boardless:{panel_url:$panel,node_token:$node_token,preset:$preset,domain:$domain,acme_email:$email,reality_target:$target,reality_private_key:$private,reality_public_key:$public,reality_short_id:$short}} end)
-      + (if $mode == "boardless" then {} else {vps_panel:{panel_url:$vps_panel,enrollment_token:$vps_enrollment,announced_version:$vps_version}} end)' \
+      + (if $mode == "boardless" then {} else {vps_panel:{panel_url:$vps_panel,enrollment_token:$vps_enrollment}} end)' \
     > "$tmp_dir/config.json"
   install -m 0600 "$tmp_dir/config.json" "$config_path"
 fi
@@ -184,12 +297,6 @@ fi
 [[ -n "$fallback_site" ]] || fallback_site="www.lovelive-anime.jp"
 [[ "$fallback_site" =~ ^[A-Za-z0-9.-]+$ && "$fallback_site" != .* && "$fallback_site" != *. ]] || die "invalid fallback site in existing configuration"
 
-xray_url="https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$xray_asset"
-curl -fsSL "$xray_url" -o "$tmp_dir/xray.zip"
-printf '%s  %s\n' "$xray_sha" "$tmp_dir/xray.zip" | sha256sum -c - || die "Xray checksum verification failed"
-unzip -p "$tmp_dir/xray.zip" xray > "$tmp_dir/xray"
-unzip -p "$tmp_dir/xray.zip" geoip.dat > "$tmp_dir/geoip.dat"
-unzip -p "$tmp_dir/xray.zip" geosite.dat > "$tmp_dir/geosite.dat"
 install -m 0755 "$tmp_dir/xray" "$install_dir/xray/xray"
 install -m 0644 "$tmp_dir/geoip.dat" "$install_dir/xray/geoip.dat"
 install -m 0644 "$tmp_dir/geosite.dat" "$install_dir/xray/geosite.dat"

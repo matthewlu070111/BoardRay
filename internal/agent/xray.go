@@ -208,9 +208,11 @@ func splitAddress(address string) (string, int, error) {
 }
 
 type xrayManager struct {
-	config RuntimeConfig
-	run    func(context.Context, string, ...string) ([]byte, error)
-	probe  func(context.Context, string) error
+	rejectedHash  string
+	beforeRestart func(context.Context) error
+	config        RuntimeConfig
+	run           func(context.Context, string, ...string) ([]byte, error)
+	probe         func(context.Context, string) error
 }
 
 func newXrayManager(config RuntimeConfig) *xrayManager {
@@ -235,6 +237,9 @@ func (m *xrayManager) prepareCertificates(ctx context.Context, specs []InboundSp
 }
 
 func (m *xrayManager) apply(ctx context.Context, specs []InboundSpec) (string, error) {
+	if err := m.recoverConfig(); err != nil {
+		return "", err
+	}
 	prepared, certificateChanged, err := m.prepareCertificates(ctx, specs)
 	if err != nil {
 		return "", err
@@ -248,18 +253,24 @@ func (m *xrayManager) apply(ctx context.Context, specs []InboundSpec) (string, e
 	current, currentErr := os.ReadFile(m.config.XrayConfig)
 	if currentErr == nil && bytes.Equal(bytes.TrimSpace(current), bytes.TrimSpace(data)) {
 		if certificateChanged {
-			if output, restartErr := m.run(ctx, "systemctl", "restart", m.config.XrayService); restartErr != nil {
-				return "", fmt.Errorf("restart Xray after certificate renewal: %w: %s", restartErr, truncate(output))
+			if err := m.checkpoint(ctx); err != nil {
+				return "", err
+			}
+			if _, err := m.run(ctx, "systemctl", "restart", m.config.XrayService); err != nil {
+				return "", err
 			}
 		} else if _, err := m.run(ctx, "systemctl", "is-active", "--quiet", m.config.XrayService); err != nil {
-			if output, startErr := m.run(ctx, "systemctl", "start", m.config.XrayService); startErr != nil {
-				return "", fmt.Errorf("start Xray: %w: %s", startErr, truncate(output))
+			if _, err := m.run(ctx, "systemctl", "start", m.config.XrayService); err != nil {
+				return "", err
 			}
 		}
 		if err := m.probeSpecs(ctx, prepared); err != nil {
 			return "", err
 		}
 		return hash, nil
+	}
+	if hash == m.rejectedHash && !certificateChanged {
+		return "", errors.New("activation previously failed; change configuration or restart agent to retry")
 	}
 	if currentErr != nil && !errors.Is(currentErr, os.ErrNotExist) {
 		return "", currentErr
@@ -284,29 +295,123 @@ func (m *xrayManager) apply(ctx context.Context, specs []InboundSpec) (string, e
 	if err := candidate.Close(); err != nil {
 		return "", err
 	}
-	if output, err := m.run(ctx, m.config.XrayBinary, "run", "-test", "-config", candidatePath); err != nil {
-		return "", fmt.Errorf("Xray rejected candidate: %w: %s", err, truncate(output))
+	if _, err := m.run(ctx, m.config.XrayBinary, "run", "-test", "-config", candidatePath); err != nil {
+		return "", fmt.Errorf("Xray rejected candidate: %w", err)
 	}
-	if err := atomicWrite(m.config.XrayConfig, append(data, '\n'), 0o600); err != nil {
+	if _, err := m.run(ctx, "systemctl", "enable", m.config.XrayService); err != nil {
 		return "", err
 	}
-	if output, err := m.run(ctx, "systemctl", "enable", m.config.XrayService); err != nil {
-		return "", fmt.Errorf("enable Xray: %w: %s", err, truncate(output))
+	backup := m.config.XrayConfig + ".rollback"
+	if currentErr == nil {
+		if err := m.checkpoint(ctx); err != nil {
+			return "", err
+		}
+		if err := atomicWrite(backup, current, 0600); err != nil {
+			return "", err
+		}
 	}
-	if output, err := m.run(ctx, "systemctl", "restart", m.config.XrayService); err != nil {
-		return "", fmt.Errorf("restart Xray: %w: %s", err, truncate(output))
-	}
-	if err := m.probeSpecs(ctx, prepared); err != nil {
+	if err := atomicWrite(m.config.XrayConfig, append(data, '\n'), 0600); err != nil {
 		return "", err
 	}
+	if _, err = m.run(ctx, "systemctl", "restart", m.config.XrayService); err == nil {
+		err = m.health(ctx, prepared)
+	} else {
+		err = fmt.Errorf("restart failed: %w", err)
+	}
+	if err != nil {
+		m.rejectedHash = hash
+		return "", errors.Join(err, m.recoverConfig())
+	}
+	if currentErr == nil {
+		if err := os.Remove(backup); err != nil {
+			return "", err
+		}
+	}
+	m.rejectedHash = ""
 	return hash, nil
+}
+
+func (m *xrayManager) checkpoint(ctx context.Context) error {
+	if m.beforeRestart == nil {
+		return nil
+	}
+	if _, err := m.run(ctx, "systemctl", "is-active", "--quiet", m.config.XrayService); err != nil {
+		return ctx.Err()
+	}
+	return m.beforeRestart(ctx)
+}
+
+func (m *xrayManager) health(ctx context.Context, specs []InboundSpec) error {
+	if err := m.probeSpecs(ctx, specs); err != nil {
+		return err
+	}
+	if _, err := m.run(ctx, "systemctl", "is-active", "--quiet", m.config.XrayService); err != nil {
+		return err
+	}
+	_, err := collectStats(ctx, m.config, m.run)
+	return err
+}
+
+func (m *xrayManager) recoverConfig() error {
+	path := m.config.XrayConfig + ".rollback"
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sampleErr := m.checkpoint(ctx)
+	if err := atomicWrite(m.config.XrayConfig, data, 0600); err != nil {
+		return err
+	}
+	if _, err := m.run(ctx, "systemctl", "restart", m.config.XrayService); err != nil {
+		return fmt.Errorf("rollback restart failed: %w", err)
+	}
+	if err := m.verifyInstalled(ctx, data); err != nil {
+		return fmt.Errorf("rollback verification failed: %w", err)
+	}
+	return errors.Join(sampleErr, os.Remove(path))
+}
+
+func Health(path string) error {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(cfg.Runtime.XrayConfig)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return newXrayManager(cfg.Runtime).verifyInstalled(ctx, data)
+}
+func (m *xrayManager) verifyInstalled(ctx context.Context, data []byte) error {
+	var cfg renderedConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	var specs []InboundSpec
+	for _, in := range cfg.Inbounds {
+		if in.Protocol == "vless" {
+			specs = append(specs, InboundSpec{Listen: in.Listen, Port: in.Port})
+		}
+	}
+	return m.health(ctx, specs)
 }
 
 func (m *xrayManager) probeSpecs(ctx context.Context, specs []InboundSpec) error {
 	type listener struct{ name, address string }
 	listeners := []listener{{name: "API", address: m.config.StatsAddress}}
 	for _, spec := range specs {
-		listeners = append(listeners, listener{name: "proxy", address: net.JoinHostPort("127.0.0.1", fmt.Sprint(spec.Port))})
+		host := "127.0.0.1"
+		if spec.Listen == "::" {
+			host = "::1"
+		}
+		listeners = append(listeners, listener{name: "proxy", address: net.JoinHostPort(host, fmt.Sprint(spec.Port))})
 	}
 	for _, listener := range listeners {
 		var probeErr error

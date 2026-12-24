@@ -125,7 +125,7 @@ func TestACMEIssueArgsUseNginxForExistingAndNewCertificates(t *testing.T) {
 	}
 }
 
-func TestPrepareACMENginxKeepsFailedConfigForDiagnosis(t *testing.T) {
+func TestPrepareACMENginxRestoresOnFailure(t *testing.T) {
 	directory := t.TempDir()
 	configPath := filepath.Join(directory, "boardray-acme.conf")
 	previous := []byte("# previous\n")
@@ -142,8 +142,8 @@ func TestPrepareACMENginxKeepsFailedConfigForDiagnosis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(content) == string(previous) || !strings.Contains(string(content), "server_name node.example.com;") {
-		t.Fatalf("failed config was not preserved: %q", content)
+	if string(content) != string(previous) {
+		t.Fatalf("previous config was not restored: %q", content)
 	}
 }
 
@@ -253,7 +253,7 @@ func TestStatsAndPersistentDeltas(t *testing.T) {
 func TestVPSPanelVersionDefaultAndOverride(t *testing.T) {
 	defaulted := Config{VPSPanel: &VPSPanelConfig{}}
 	defaults(&defaulted)
-	if defaulted.VPSPanel.AnnouncedVersion != VPSPanelVersion {
+	if defaulted.VPSPanel.AnnouncedVersion != "" {
 		t.Fatalf("default version = %q", defaulted.VPSPanel.AnnouncedVersion)
 	}
 	custom := Config{VPSPanel: &VPSPanelConfig{AnnouncedVersion: "v0.26.1"}}
@@ -295,7 +295,7 @@ func TestXrayValidationFailureKeepsCurrentConfig(t *testing.T) {
 	}
 	manager.probe = func(context.Context, string) error { return nil }
 	_, err := manager.apply(context.Background(), []InboundSpec{{Source: "vps-panel", ID: "1", Listen: "0.0.0.0", Port: 443, Security: "reality", ServerName: "www.example.com", RealityTarget: "www.example.com:443", PrivateKey: "private", ShortID: "0123456789abcdef"}})
-	if err == nil || !strings.Contains(err.Error(), "bad candidate") {
+	if err == nil || !strings.Contains(err.Error(), "rejected candidate") {
 		t.Fatalf("apply error = %v", err)
 	}
 	data, _ := os.ReadFile(configPath)
@@ -304,7 +304,7 @@ func TestXrayValidationFailureKeepsCurrentConfig(t *testing.T) {
 	}
 }
 
-func TestXrayRestartFailureKeepsNewConfig(t *testing.T) {
+func TestXrayRestartFailureRestoresConfig(t *testing.T) {
 	directory := t.TempDir()
 	configPath := filepath.Join(directory, "config.json")
 	if err := os.WriteFile(configPath, []byte("old\n"), 0o600); err != nil {
@@ -323,8 +323,8 @@ func TestXrayRestartFailureKeepsNewConfig(t *testing.T) {
 		t.Fatalf("apply error = %v", err)
 	}
 	data, _ := os.ReadFile(configPath)
-	if string(data) == "old\n" || !strings.Contains(string(data), `"dokodemo-door"`) {
-		t.Fatalf("new config was not preserved: %q", data)
+	if string(data) != "old\n" {
+		t.Fatalf("old config was not restored: %q", data)
 	}
 }
 

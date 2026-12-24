@@ -28,10 +28,17 @@ func systemInfoMessage(ctx context.Context) map[string]any {
 	osName, osVersion := linuxRelease()
 	kernelBytes, _ := exec.Command("uname", "-r").Output()
 	ipv4, ipv6 := interfaceAddresses()
+	var public6 string
+	for _, addr := range ipv6 {
+		if ip := net.ParseIP(addr); ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			public6 = addr
+			break
+		}
+	}
 	return map[string]any{
 		"type": "system_info", "hostname": hostname, "os_name": osName, "os_version": osVersion,
 		"kernel": strings.TrimSpace(string(kernelBytes)), "arch": runtime.GOARCH, "ipv4": ipv4, "ipv6": ipv6,
-		"public_ipv4": publicIPv4(ctx),
+		"public_ipv4": publicIPv4(ctx), "public_ipv6": public6,
 	}
 }
 

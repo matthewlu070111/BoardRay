@@ -60,10 +60,17 @@ func TestVPSPanelClientContract(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/agent/register":
 			var body struct {
-				AgentVersion string `json:"agent_version"`
+				AgentVersion   string   `json:"agent_version"`
+				Implementation string   `json:"agent_implementation"`
+				API            int      `json:"agent_api_version"`
+				Capabilities   []string `json:"agent_capabilities"`
+				Enrollment     string   `json:"enrollment_token"`
 			}
 			if json.NewDecoder(r.Body).Decode(&body) != nil {
 				t.Fatal("invalid registration body")
+			}
+			if body.API != 1 || body.Implementation != implementation || strings.Join(body.Capabilities, ",") != capabilities || body.Enrollment != "enrollment" {
+				t.Fatal("registration metadata")
 			}
 			registeredVersion = body.AgentVersion
 			return response(http.StatusCreated, `{"agent_id":2,"server_id":3,"agent_token":"agent-token"}`), nil
@@ -83,16 +90,16 @@ func TestVPSPanelClientContract(t *testing.T) {
 			return response(http.StatusNotFound, ""), nil
 		}
 	})}
-	config := &VPSPanelConfig{PanelURL: "https://vps.example", EnrollmentToken: "enrollment", AnnouncedVersion: VPSPanelVersion}
-	client := &vpsPanelClient{config: config, client: httpClient}
-	if err := client.register(context.Background()); err != nil || config.AgentToken != "agent-token" || config.EnrollmentToken != "" || registeredVersion != VPSPanelVersion {
+	config := &VPSPanelConfig{PanelURL: "https://vps.example", EnrollmentToken: "enrollment", AnnouncedVersion: "v0.25.0"}
+	client := &vpsPanelClient{version: Version, config: config, client: httpClient}
+	if err := client.register(context.Background()); err != nil || config.AgentToken != "agent-token" || config.EnrollmentToken != "" || registeredVersion != Version {
 		t.Fatalf("register = %+v, %v", config, err)
 	}
 	state, err := client.fetch(context.Background())
 	if err != nil || state.Version != 7 {
 		t.Fatalf("fetch = %+v, %v", state, err)
 	}
-	if err := client.reportConfig(context.Background(), 7, nil); err != nil || configStatus != "success" {
+	if err := client.reportConfig(context.Background(), &state, nil); err != nil || configStatus != "success" {
 		t.Fatalf("report = %q, %v", configStatus, err)
 	}
 }

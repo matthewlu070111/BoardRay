@@ -18,15 +18,18 @@ jobs:
           go-version: "1.26.0"
       - name: Verify generated Xray configuration
         run: |
-          curl -fsSL https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-linux-64.zip -o /tmp/xray.zip
-          echo '23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae  /tmp/xray.zip' | sha256sum -c -
+          XRAY_VERSION=$(awk -F'"' '/^XRAY_VERSION=/{print $2}' scripts/install.sh)
+          XRAY_AMD64_SHA256=$(awk -F'"' '/^XRAY_AMD64_SHA256=/{print $2}' scripts/install.sh)
+          curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-64.zip" -o /tmp/xray.zip
+          echo "$XRAY_AMD64_SHA256  /tmp/xray.zip" | sha256sum -c -
           unzip -p /tmp/xray.zip xray > /tmp/xray
           unzip -p /tmp/xray.zip geoip.dat > /tmp/geoip.dat
           unzip -p /tmp/xray.zip geosite.dat > /tmp/geosite.dat
           chmod +x /tmp/xray
           BOARDRAY_TEST_XRAY=/tmp/xray go test ./...
+          go test -race ./...
           go vet ./...
-          bash -n scripts/*.sh
+          for script in scripts/*.sh; do bash -n "$script" || exit 1; done
       - name: Build release assets
         env:
           VERSION: ${{ github.ref_name }}
@@ -36,6 +39,7 @@ jobs:
           sha256sum boardray-linux-amd64 boardray-linux-arm64 > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: docs/RELEASE.md
           files: |
             boardray-linux-amd64
             boardray-linux-arm64

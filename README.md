@@ -3,12 +3,17 @@
 BoardRay 是一个由 Xray 驱动的节点 Agent。它可以同时接入 [BoardLess](https://github.com/matthewlu070111/BoardLess) 和
 [vps-panel](https://github.com/renaissance0721/vps-panel)，并把双方下发的 VLESS 入站合并到一个受管 Xray 进程。
 
-首版有意只支持两种固定组合：
+**v0.5.0** 对接 [VPS Panel v0.92.97](https://github.com/renaissance0721/vps-panel/releases/tag/v0.92.97) 的 Agent API v1，受管核心为 [Xray v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)。
+请先在 [Releases](https://github.com/matthewlu070111/BoardRay/releases) 确认版本已发布。下载对应架构的 `boardray-linux-amd64` 或 `boardray-linux-arm64` 和 `SHA256SUMS` 后，可执行 `sha256sum --ignore-missing -c SHA256SUMS`。
+
+支持以下两种固定组合：
 
 - VLESS + TCP + TLS + XTLS Vision
 - VLESS + TCP/RAW + REALITY + XTLS Vision
 
 不支持任意 Xray JSON、Shadowsocks、Realm、VMess 或 Trojan。vps-panel 下发这些配置时，Agent 会明确回报失败。
+
+VPS Panel 返回 `realm.purge=true` 时，BoardRay 会报告 Realm 不支持清理，全局同步状态会显示失败。请查看 Xray 组件回执确认代理是否已生效。BoardLess 使用可重试的增量报告，VPS Panel 使用跨 Xray 重启的累计计数。升级不会补算历史差额。
 
 ## BoardLess 后端识别
 
@@ -71,8 +76,13 @@ sudo bash scripts/install.sh \
   --reality-short-id '0123456789abcdef' \
   --vps-panel-url https://vps-panel.example.com \
   --vps-enrollment-token 'ONE_TIME_TOKEN' \
-  --vps-agent-version v0.25.0 \
   --unattended
+```
+
+仅接入 VPS Panel：
+
+```bash
+sudo bash scripts/install.sh --mode vps-panel --vps-panel-url https://vps-panel.example.com --vps-enrollment-token 'ONE_TIME_TOKEN' --unattended
 ```
 
 ## 更新已有安装
@@ -82,33 +92,17 @@ sudo bash scripts/install.sh \
 
 ```bash
 wget -O /tmp/boardray-install.sh \
-  https://raw.githubusercontent.com/matthewlu070111/BoardRay/v0.4.2/scripts/install.sh
-echo '1f0f8434dc6092226b5d60ca7902086c2485aa33ac847f8c792a146409c8f85c  /tmp/boardray-install.sh' | sha256sum -c -
+  https://raw.githubusercontent.com/matthewlu070111/BoardRay/v0.5.0/scripts/install.sh
+echo 'f3aa66952d19cc4cd1b69dabac5226d1bcab3829b9dcf9f749e450cbcd1122d6  /tmp/boardray-install.sh' | sha256sum -c -
 sudo bash /tmp/boardray-install.sh --update --unattended
 ```
 
-### 强制补齐网页落地
+### 迁移与回滚
 
-已有节点缺少网页落地，或需要重新生成受管 Nginx 回落配置时，可使用固定版本的
-[网页落地更新脚本](https://raw.githubusercontent.com/matthewlu070111/BoardRay/v0.4.2/scripts/install.sh)。下面的命令会安装
-`v0.4.2`、重建 `/etc/nginx/conf.d/boardray.conf`，并把网页落地常驻开关写回
-`/etc/boardray/config.json`：
-
-```bash
-wget -O /tmp/boardray-fallback-update.sh \
-  https://raw.githubusercontent.com/matthewlu070111/BoardRay/v0.4.2/scripts/install.sh
-echo '1f0f8434dc6092226b5d60ca7902086c2485aa33ac847f8c792a146409c8f85c  /tmp/boardray-fallback-update.sh' | sha256sum -c -
-sudo bash /tmp/boardray-fallback-update.sh \
-  --update \
-  --fallback-site www.lovelive-anime.jp \
-  --force-fallback \
-  --unattended
-```
-
-将 `www.lovelive-anime.jp` 替换为需要展示的 HTTPS 落地站点域名；只接受主机名，不要填写协议、路径或查询参数。
-该命令会强制覆盖已有的 `runtime.fallback_site`。从 v0.4.2 开始，`vless-tcp-xtls-vision` TLS 预设始终设置
-`runtime.fallback_always_on=true`：即使节点尚未审核、BoardLess 暂时不可用或有效代理用户为零，TLS 端口仍只为网页落地保持监听。
-`--force-fallback` 为旧版更新命令保留兼容；REALITY 预设不使用 TLS fallback，传入该参数会被安装器明确拒绝。
+升级需要 `flock`、`curl`、`jq`、`unzip`、`sha256sum` 和正常运行的受管 Xray。请安排维护窗口，重启会中断连接。
+安装器先用新核心测试现有配置，再暂停 Agent、采集统计、替换程序和地理数据库。服务、监听或统计检查失败会尝试恢复备份。若进程被强制终止，重新运行同一更新命令以触发恢复。不要删除 `.upgrade` 或直接覆盖状态文件。
+已有安装保留 Nginx、ACME 和回落设置。升级时请勿指定 `--force-fallback` 或 `--fallback-site`。TLS 预设在无有效用户时仍提供网页回落，REALITY 无此行为。
+详见[迁移说明](docs/MIGRATION.md)、[核心升级](docs/XRAY_CORE_UPGRADE.md)与[兼容矩阵](docs/VPS_PANEL_COMPATIBILITY.md)。
 
 更新完成后确认版本和服务状态：
 
@@ -122,13 +116,13 @@ systemctl status boardray-agent boardray-xray --no-pager
 
 ### `mode=both` 运行逻辑
 
-在 BoardLess 新增节点时勾选“同时同步到 VPS Panel”，面板会额外要求 VPS Panel 地址、一次性注册令牌和兼容版本，并生成带 `--mode both` 的安装命令。兼容版本默认 `v0.25.0`，也可用 `--vps-agent-version` 跟随 VPS Panel 的发布节奏自行调整。运行逻辑如下：
+在 BoardLess 新增节点时勾选“同时同步到 VPS Panel”，填入地址及一次性注册令牌。BoardRay 使用自己的版本与实现标识 `io.github.matthewlu070111.boardray`。旧参数 `--vps-agent-version` 已废弃并忽略。已有 Agent Token 通过认证 WebSocket 补全旧记录身份，身份不匹配时保留凭据，请检查服务器记录。
 
 1. 安装程序先使用 BoardLess `installToken` 完成 bootstrap，取得正式 `nodeToken`；REALITY 私钥仍只在节点本机生成和保存。
 2. BoardRay 启动后使用 VPS Panel `enrollment_token` 调用 `/api/agent/register`。注册成功后把返回的 `agent_token` 写入权限为 `0600` 的本机配置，并清空本机的一次性注册令牌。
 3. BoardLess 每 30 秒拉取一次完整用户快照并发送心跳；VPS Panel 同时通过认证 WebSocket 触发变更，并由同一轮同步读取 desired state。任一控制面暂时不可用不会停止另一个控制面的同步。
 4. 两边的配置先转换为统一的入站模型，再合并成一份 Xray 配置。BoardLess 管理的入站优先；如果 VPS Panel Proxy 使用了同一端口，该 Proxy 会被跳过，并向 VPS Panel 回报该版本应用失败。
-5. 合并结果必须通过 `xray run -test` 才会原子替换并重启受管 Xray。验证失败不会写入；写入后的启动或探测失败会保留新配置和错误现场，同时把失败结果回报 VPS Panel。
+5. 合并结果必须通过 `xray run -test` 才会原子替换并重启受管 Xray。验证失败不会写入；写入后的启动或探测失败会尝试恢复旧配置，同时把失败结果回报 VPS Panel。
 6. 用户统计严格按命名空间分流：`br-user-*` 只汇总并上报 BoardLess，`vp-client-*` 只上报 VPS Panel。一个控制面的用户、凭据、到期时间和流量不会发送给另一个控制面。
 7. BoardLess 鉴权收到 `401` 时立即撤销 BoardLess 入站；普通网络失败最多沿用最近快照 15 分钟。VPS Panel 暂时拉取失败时保留最近成功的 desired state，直到收到并成功应用更新版本。
 
@@ -136,11 +130,11 @@ systemctl status boardray-agent boardray-xray --no-pager
 
 BoardLess 生成的一次性安装命令使用 `--install-token`。安装程序会把令牌放在 `/api/node/v1/bootstrap` 的 JSON 请求体中；控制面返回的 `nodeToken` 只写入本机 `0600` 配置文件，不会输出到终端。若连接到尚未实现 bootstrap 的旧控制面，安装程序会在收到 `404` 后停止并提示改用 `--node-token`，不会自动降级或泄露令牌。
 
-重复执行安装命令会更新已校验的 Agent、Xray 和 acme.sh，保留现有凭据和控制面配置，并把回落字段迁移到受管 Nginx 配置。
+升级使用 `--update`，不重新注册。
 
 ### Nginx 回落
 
-安装和更新都会确保 Nginx 已安装，并生成独立的 `/etc/nginx/conf.d/boardray.conf`。现有 BoardRay 配置会自动迁移为：
+首次安装会确保 Nginx 已安装，并生成独立的 `/etc/nginx/conf.d/boardray.conf`。新安装的回落设置为：
 
 ```json
 {
@@ -159,7 +153,7 @@ BoardLess 生成的一次性安装命令使用 `--install-token`。安装程序�
 - BoardLess 每 30 秒拉取完整用户快照，失联最多沿用 15 分钟；令牌收到 `401` 时立即撤销其入站。
 - vps-panel 使用原生注册、认证 WebSocket、配置版本、配置回执、主机指标和流量接口。
 - 双控制面监听端口冲突时 BoardLess 优先；冲突的 vps-panel Proxy 被跳过并收到失败回执。
-- 所有配置先经 `xray run -test`，再原子替换、重启并探测 API 与代理监听端口；失败时保留新配置和错误现场。
+- 所有配置先经 `xray run -test`，再原子替换、重启并探测 API 与代理监听端口；激活失败时尝试回滚已有配置。
 - TLS 使用固定并校验的 acme.sh，通过 Nginx 模式完成 HTTP-01 签发；Agent 会按实际域名更新独立的 `/etc/nginx/conf.d/boardray-acme.conf`，校验并热重载 Nginx，全程无需停止服务。证书提前 30 天续期，Xray 在证书更新后自动重启。
 - Xray 的本地 API 入站仅启用 `StatsService`，只采集用户上下行流量；同时启用 Cloudflare DoH、广告/BT/中国及私网目标阻断，并为代理入站启用 HTTP/TLS/QUIC 嗅探。
 - TLS 最低版本为 1.3，证书启用 OCSP stapling；Nginx 回落使用独立 HTTP/1.1 与 HTTP/2 端口及 PROXY protocol。
@@ -193,7 +187,7 @@ journalctl -u boardray-agent -f
 
 ```bash
 wget -O /tmp/boardray-uninstall.sh \
-  https://raw.githubusercontent.com/matthewlu070111/BoardRay/v0.4.2/scripts/uninstall.sh
+  https://raw.githubusercontent.com/matthewlu070111/BoardRay/v0.5.0/scripts/uninstall.sh
 echo 'b77b709518d5c5017d4d27e8ef258f4299a8ce73e9f462ca71776a25057583f9  /tmp/boardray-uninstall.sh' | sha256sum -c -
 ```
 
@@ -232,15 +226,16 @@ test ! -e /etc/nginx/conf.d/boardray.conf
 
 ```bash
 go test ./...
+go test -race ./...
 go vet ./...
-bash -n scripts/*.sh
+for script in scripts/*.sh; do bash -n "$script" || exit 1; done
 ```
 
-设置 `BOARDRAY_TEST_XRAY=/path/to/xray` 后，测试还会用真实的 Xray `run -test` 校验 TLS 与 REALITY 合并配置。Release CI 固定使用 Xray `v26.3.27` 执行该检查。
+设置 `BOARDRAY_TEST_XRAY=/path/to/xray` 后，测试还会用真实的 Xray `run -test` 校验 TLS 与 REALITY 合并配置。Release CI 固定使用 Xray `v26.12.22` 执行该检查。
 
 ## 安全边界
 
-- Xray 固定为 `v26.3.27`，amd64/arm64 下载均校验 SHA-256。
-- vps-panel 兼容目标默认 `v0.25.0`，可通过 `--vps-agent-version` 自定义；BoardRay 不接受其自动升级指令。
+- Xray 固定为 `v26.12.22`，amd64/arm64 下载均校验 SHA-256。
+- BoardRay 拒绝自动升级、自动卸载、共享运行时清理、防火墙管理、诊断和探测指令。
 - 配置、token、私钥和运行状态不会写入普通日志。
 - Agent 不接管已有第三方 Xray，也不自动修改云防火墙或 DNS。

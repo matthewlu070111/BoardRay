@@ -6,9 +6,13 @@ import (
 )
 
 const (
-	PresetTLS       = "vless-tcp-xtls-vision"
-	PresetReality   = "vless-tcp-xtls-vision-reality"
-	VPSPanelVersion = "v0.25.0"
+	PresetTLS      = "vless-tcp-xtls-vision"
+	PresetReality  = "vless-tcp-xtls-vision-reality"
+	Version        = "v0.5.0"
+	PanelRelease   = "v0.92.97"
+	implementation = "io.github.matthewlu070111.boardray"
+	apiVersion     = 1
+	capabilities   = "client_traffic,config.components.v1,metrics,proxy.vless.reality,proxy.vless.tls.acme"
 )
 
 type Config struct {
@@ -36,7 +40,7 @@ type VPSPanelConfig struct {
 	AgentToken       string `json:"agent_token,omitempty"`
 	AgentID          int64  `json:"agent_id,omitempty"`
 	ServerID         int64  `json:"server_id,omitempty"`
-	AnnouncedVersion string `json:"announced_version"`
+	AnnouncedVersion string `json:"announced_version,omitempty"`
 }
 
 type RuntimeConfig struct {
@@ -90,13 +94,23 @@ type BoardLessUser struct {
 }
 
 type VPSDesiredState struct {
-	Version int64 `json:"version"`
-	Xray    struct {
-		Enabled bool              `json:"enabled"`
-		Proxies []VPSDesiredProxy `json:"proxies"`
+	Components   bool              `json:"component_results"`
+	Decommission bool              `json:"decommission"`
+	Block        bool              `json:"block_china_inbound"`
+	Whitelist    []string          `json:"china_inbound_whitelist"`
+	Singbox      json.RawMessage   `json:"singbox,omitempty"`
+	Migrations   []json.RawMessage `json:"hysteria2_migrations,omitempty"`
+	Inactive     []json.RawMessage `json:"inactive_hysteria2,omitempty"`
+	Version      int64             `json:"version"`
+	Xray         struct {
+		Enabled    *bool             `json:"enabled"`
+		Purge      bool              `json:"purge"`
+		Preference string            `json:"outbound_preference"`
+		Proxies    []VPSDesiredProxy `json:"proxies"`
 	} `json:"xray"`
 	Realm struct {
 		Enabled bool              `json:"enabled"`
+		Purge   bool              `json:"purge"`
 		Relays  []json.RawMessage `json:"relays"`
 	} `json:"realm"`
 }
@@ -170,6 +184,12 @@ type UsageEntry struct {
 }
 
 type persistentState struct {
+	Delivered          map[string]Counter `json:"vps_delivered,omitempty"`
+	ComponentReceipt   bool               `json:"component_receipt,omitempty"`
+	Baselines          map[string]bool    `json:"vps_baselines,omitempty"`
+	VPSHighWater       int64              `json:"vps_high_water,omitempty"`
+	Totals             map[string]Counter `json:"vps_totals,omitempty"`
+	Generation         string             `json:"generation,omitempty"`
 	BoardLessSnapshot  *BoardLessSnapshot `json:"boardless_snapshot,omitempty"`
 	BoardLessFetched   time.Time          `json:"boardless_fetched,omitempty"`
 	VPSDesired         *VPSDesiredState   `json:"vps_desired,omitempty"`
